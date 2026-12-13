@@ -1,5 +1,5 @@
 /*
- * Copyright 2002-2020 the original author or authors.
+ * Copyright 2002-2023 the original author or authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -144,6 +144,78 @@ public class HandlerMappingIntrospectorTests {
 		if (usePathPatterns) {
 			assertThat(parser.getParsedPatterns()).containsExactly("/path/*", "/p*/*", "/b*/*");
 		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = {true, false})
+	void getMatchableWithPatternMissingLeadingSlash(boolean usePathPatterns) throws Exception {
+
+		TestPathPatternParser parser = new TestPathPatternParser();
+
+		GenericWebApplicationContext context = new GenericWebApplicationContext();
+		context.registerBean("mapping", SimpleUrlHandlerMapping.class, () -> {
+			SimpleUrlHandlerMapping mapping = new SimpleUrlHandlerMapping();
+			if (usePathPatterns) {
+				mapping.setPatternParser(parser);
+			}
+			mapping.setUrlMap(Collections.singletonMap("/path/*", new Object()));
+			return mapping;
+		});
+		context.refresh();
+
+		MockHttpServletRequest request = new MockHttpServletRequest("GET", "/path/123");
+
+		// Initialize the RequestPath. At runtime, ServletRequestPathFilter is expected to do that.
+		if (usePathPatterns) {
+			ServletRequestPathUtils.parseAndCache(request);
+		}
+
+		MatchableHandlerMapping mapping = initIntrospector(context).getMatchableHandlerMapping(request);
+
+		assertThat(mapping).isNotNull();
+
+		// e.g. Spring Security mvcMatchers("**") must still match all paths
+		assertThat(mapping.match(request, "**")).isNotNull();
+		assertThat(mapping.match(request, "path/*")).isNotNull();
+		assertThat(mapping.match(request, "p*/*")).isNotNull();
+		assertThat(mapping.match(request, "b*/*")).isNull();
+
+		if (usePathPatterns) {
+			assertThat(parser.getParsedPatterns()).containsExactly("/path/*", "/**", "/path/*", "/p*/*", "/b*/*");
+		}
+	}
+
+	@ParameterizedTest
+	@ValueSource(booleans = {true, false})
+	void getMatchableWithRequestMappingAndPatternMissingLeadingSlash(boolean usePathPatterns) throws Exception {
+
+		GenericWebApplicationContext context = new GenericWebApplicationContext();
+		context.registerBean("mapping", RequestMappingHandlerMapping.class, () -> {
+			RequestMappingHandlerMapping mapping = new RequestMappingHandlerMapping();
+			if (usePathPatterns) {
+				mapping.setPatternParser(new PathPatternParser());
+			}
+			return mapping;
+		});
+		context.registerBean("controller", TestController.class, TestController::new);
+		context.refresh();
+
+		MockHttpServletRequest request = new MockHttpServletRequest("POST", "/path");
+
+		// Initialize the RequestPath. At runtime, ServletRequestPathFilter is expected to do that.
+		if (usePathPatterns) {
+			ServletRequestPathUtils.parseAndCache(request);
+		}
+
+		MatchableHandlerMapping mapping = initIntrospector(context).getMatchableHandlerMapping(request);
+
+		assertThat(mapping).isNotNull();
+
+		// e.g. Spring Security mvcMatchers("**") must still match all paths
+		assertThat(mapping.match(request, "**")).isNotNull();
+		assertThat(mapping.match(request, "path")).isNotNull();
+		assertThat(mapping.match(request, "pa*")).isNotNull();
+		assertThat(mapping.match(request, "b*")).isNull();
 	}
 
 	@Test
