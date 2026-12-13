@@ -152,6 +152,32 @@ class PathResourceLookupFunctionTests {
 		assertThat(function.apply(initRequest("GET", "/resources/" + requestPath))).isEmpty();
 	}
 
+	@Test  // CVE-2026-41843
+	void protectedDirectoryIsRejectedRegardlessOfCase(@TempDir Path tempDir) throws Exception {
+		Path locationDir = Files.createDirectory(tempDir.resolve("public"));
+		Files.write(locationDir.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+		Path webInf = Files.createDirectory(locationDir.resolve("web-inf"));
+		Files.write(webInf.resolve("web.xml"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path metaInf = Files.createDirectory(locationDir.resolve("meta-inf"));
+		Files.write(metaInf.resolve("MANIFEST.MF"), "secret".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationDir.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		assertThat(function.apply(initRequest("GET", "/resources/response.txt"))).isPresent();
+
+		// Lower/mixed case variants of the protected directories must be rejected
+		assertThat(function.apply(initRequest("GET", "/resources/web-inf/web.xml"))).isEmpty();
+		assertThat(function.apply(initRequest("GET", "/resources/Web-Inf/web.xml"))).isEmpty();
+		assertThat(function.apply(initRequest("GET", "/resources/meta-inf/MANIFEST.MF"))).isEmpty();
+		assertThat(function.apply(initRequest("GET", "/resources/Meta-Inf/MANIFEST.MF"))).isEmpty();
+
+		// ... including encoded variants
+		assertThat(function.apply(initRequest("GET", "/resources/%77eb-inf/web.xml"))).isEmpty();
+		assertThat(function.apply(initRequest("GET", "/resources/%6Deta-inf/MANIFEST.MF"))).isEmpty();
+	}
+
 	/**
 	 * Create {@code <tempDir>/static/} as location, with {@code static/link}
 	 * pointing to {@code <tempDir>/other/}, so that {@code static/link/../secret.txt}

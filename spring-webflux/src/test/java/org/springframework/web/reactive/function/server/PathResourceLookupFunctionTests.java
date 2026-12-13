@@ -166,6 +166,41 @@ public class PathResourceLookupFunctionTests {
 				.verify();
 	}
 
+	@Test  // CVE-2026-41843
+	public void protectedDirectoryIsRejectedRegardlessOfCase(@TempDir Path tempDir) throws Exception {
+		Path locationDir = Files.createDirectory(tempDir.resolve("public"));
+		Files.write(locationDir.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+		Path webInf = Files.createDirectory(locationDir.resolve("web-inf"));
+		Files.write(webInf.resolve("web.xml"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path metaInf = Files.createDirectory(locationDir.resolve("meta-inf"));
+		Files.write(metaInf.resolve("MANIFEST.MF"), "secret".getBytes(StandardCharsets.UTF_8));
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationDir.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		StepVerifier.create(function.apply(initRequest("/resources/response.txt")))
+				.expectNextCount(1)
+				.expectComplete()
+				.verify();
+
+		// Lower/mixed case variants of the protected directories must be rejected
+		expectEmpty(function, "/resources/web-inf/web.xml");
+		expectEmpty(function, "/resources/Web-Inf/web.xml");
+		expectEmpty(function, "/resources/meta-inf/MANIFEST.MF");
+		expectEmpty(function, "/resources/Meta-Inf/MANIFEST.MF");
+
+		// ... including encoded variants
+		expectEmpty(function, "/resources/%77eb-inf/web.xml");
+		expectEmpty(function, "/resources/%6Deta-inf/MANIFEST.MF");
+	}
+
+	private static void expectEmpty(PathResourceLookupFunction function, String requestUri) {
+		StepVerifier.create(function.apply(initRequest(requestUri)))
+				.expectComplete()
+				.verify();
+	}
+
 	/**
 	 * Create {@code <tempDir>/static/} as location, with {@code static/link}
 	 * pointing to {@code <tempDir>/other/}, so that {@code static/link/../secret.txt}

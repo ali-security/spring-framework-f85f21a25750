@@ -41,6 +41,7 @@ import org.springframework.core.io.UrlResource;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.util.DigestUtils;
 import org.springframework.util.StringUtils;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.accept.ContentNegotiationManager;
@@ -416,6 +417,71 @@ public class ResourceHttpRequestHandlerTests {
 		assertThat(this.response.getStatus()).isEqualTo(HttpStatus.OK.value());
 		assertThat(this.response.getContentAsString()).isEqualTo("inside");
 
+		testInvalidPath(requestPath, handler);
+	}
+
+	@Test  // CVE-2026-41843
+	public void testInvalidPathWithCaseInsensitiveProtectedDirectory() throws Exception {
+
+		// Use mock ResourceResolver: i.e. we're only testing upfront validations...
+
+		Resource resource = mock(Resource.class);
+		given(resource.getFilename()).willThrow(new AssertionError("Resource should not be resolved"));
+		given(resource.getInputStream()).willThrow(new AssertionError("Resource should not be resolved"));
+		ResourceResolver resolver = mock(ResourceResolver.class);
+		given(resolver.resolveResource(any(), any(), any(), any())).willReturn(resource);
+
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(new ClassPathResource("test/", getClass())));
+		handler.setResourceResolvers(Collections.singletonList(resolver));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+
+		// On case-insensitive file systems these reach the same files as "WEB-INF" / "META-INF"
+		testInvalidPath("web-inf/web.xml", handler);
+		testInvalidPath("/web-inf/web.xml", handler);
+		testInvalidPath("Web-Inf/web.xml", handler);
+		testInvalidPath("meta-inf/MANIFEST.MF", handler);
+		testInvalidPath("/Meta-Inf/MANIFEST.MF", handler);
+
+		// ... and encoded variants
+		testInvalidPath("%77eb-inf/web.xml", handler);
+		testInvalidPath("%6Deta-inf/MANIFEST.MF", handler);
+	}
+
+	@ParameterizedTest  // CVE-2026-41842
+	@ValueSource(strings = {"WEB-INF", "META-INF", "web-inf", "meta-inf"})
+	public void shouldRejectProtectedDirectoryReachedThroughVersionRemoval(
+			String protectedDirName, @TempDir Path tempDir) throws Exception {
+
+		Path staticDir = Files.createDirectory(tempDir.resolve("static"));
+		byte[] publicContent = "public".getBytes(StandardCharsets.UTF_8);
+		Files.write(staticDir.resolve("public.txt"), publicContent);
+		Path protectedDir = Files.createDirectory(staticDir.resolve(protectedDirName));
+		byte[] secretContent = "secret".getBytes(StandardCharsets.UTF_8);
+		Files.write(protectedDir.resolve("web.xml"), secretContent);
+
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(new FileSystemResource(staticDir.toString() + "/")));
+		handler.setResourceResolvers(Arrays.asList(
+				new VersionResourceResolver().addContentVersionStrategy("/**"), new PathResourceResolver()));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+
+		// Versioned resources within the location are still served
+		String publicHash = DigestUtils.md5DigestAsHex(publicContent);
+		this.request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE, "public-" + publicHash + ".txt");
+		this.response = new MockHttpServletResponse();
+		handler.handleRequest(this.request, this.response);
+		assertThat(this.response.getStatus()).isEqualTo(HttpStatus.OK.value());
+		assertThat(this.response.getContentAsString()).isEqualTo("public");
+
+		// e.g. "WEB-<hash>-INF/web-<hash>.xml" clears the upfront checks, but removing
+		// every occurrence of the version would turn it into "WEB-INF/web.xml"
+		String secretHash = DigestUtils.md5DigestAsHex(secretContent);
+		int index = protectedDirName.indexOf('-');
+		String requestPath = protectedDirName.substring(0, index) + "-" + secretHash +
+				protectedDirName.substring(index) + "/web-" + secretHash + ".xml";
 		testInvalidPath(requestPath, handler);
 	}
 
