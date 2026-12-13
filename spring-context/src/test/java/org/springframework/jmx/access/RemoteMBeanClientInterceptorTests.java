@@ -37,9 +37,9 @@ import org.springframework.util.SocketUtils;
  */
 class RemoteMBeanClientInterceptorTests extends MBeanClientInterceptorTests {
 
-	private final int servicePort = SocketUtils.findAvailableTcpPort();
+	private int servicePort = SocketUtils.findAvailableTcpPort();
 
-	private final String serviceUrl = "service:jmx:jmxmp://localhost:" + servicePort;
+	private String serviceUrl = "service:jmx:jmxmp://localhost:" + servicePort;
 
 
 	private JMXConnectorServer connectorServer;
@@ -50,14 +50,24 @@ class RemoteMBeanClientInterceptorTests extends MBeanClientInterceptorTests {
 	@Override
 	public void onSetUp() throws Exception {
 		super.onSetUp();
-		this.connectorServer = JMXConnectorServerFactory.newJMXConnectorServer(getServiceUrl(), null, getServer());
-		try {
-			this.connectorServer.start();
-		}
-		catch (BindException ex) {
-			System.out.println("Skipping remote JMX tests because binding to local port ["
-					+ this.servicePort + "] failed: " + ex.getMessage());
-			runTests = false;
+		// The port picked by findAvailableTcpPort() can be taken before the connector binds it;
+		// retry on a fresh port instead of silently skipping the remote JMX tests.
+		for (int attempt = 1; ; attempt++) {
+			this.connectorServer = JMXConnectorServerFactory.newJMXConnectorServer(getServiceUrl(), null, getServer());
+			try {
+				this.connectorServer.start();
+				break;
+			}
+			catch (BindException ex) {
+				if (attempt >= 5) {
+					System.out.println("Skipping remote JMX tests because binding to local port ["
+							+ this.servicePort + "] failed: " + ex.getMessage());
+					runTests = false;
+					break;
+				}
+				this.servicePort = SocketUtils.findAvailableTcpPort();
+				this.serviceUrl = "service:jmx:jmxmp://localhost:" + this.servicePort;
+			}
 		}
 	}
 

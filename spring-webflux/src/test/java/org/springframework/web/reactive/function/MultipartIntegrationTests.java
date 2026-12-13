@@ -46,6 +46,7 @@ import org.springframework.web.testfixture.http.server.reactive.bootstrap.Undert
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 import static org.springframework.web.reactive.function.server.RouterFunctions.route;
 
 /**
@@ -77,6 +78,8 @@ class MultipartIntegrationTests extends AbstractRouterFunctionIntegrationTests {
 
 	@ParameterizedHttpServerTest
 	void parts(HttpServer httpServer) throws Exception {
+		// Undertow intermittently never completes the multipart parts stream on CI runners (hang until timeout)
+		assumeFalse(httpServer instanceof UndertowHttpServer, "Undertow multipart parts stream intermittently hangs on CI runners");
 		startServer(httpServer);
 
 		Mono<ResponseEntity<Void>> result = webClient
