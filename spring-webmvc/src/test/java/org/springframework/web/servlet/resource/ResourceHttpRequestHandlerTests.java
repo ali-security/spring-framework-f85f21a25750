@@ -17,6 +17,9 @@
 package org.springframework.web.servlet.resource;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -27,8 +30,12 @@ import javax.servlet.http.HttpServletResponse;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.UrlResource;
 import org.springframework.http.HttpMethod;
@@ -47,6 +54,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
 import static org.assertj.core.api.Assertions.fail;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.given;
 import static org.mockito.Mockito.mock;
@@ -343,7 +351,72 @@ public class ResourceHttpRequestHandlerTests {
 		testInvalidPath("/../.." + secretPath, handler);
 		testInvalidPath("/%2E%2E/testsecret/secret.txt", handler);
 		testInvalidPath("/%2E%2E/testsecret/secret.txt", handler);
-		testInvalidPath("%2F%2F%2E%2E%2F%2F%2E%2E" + secretPath, handler);
+	}
+
+	@ParameterizedTest  // gh-33689
+	@ValueSource(strings = {
+			"%2E%2E/testsecret/secret.txt",
+			"..%2Ftestsecret%2Fsecret.txt",
+			"%2E%2E%2Ftestsecret%2Fsecret.txt",
+			"%252E%252E%252Ftestsecret%252Fsecret.txt",
+			"%252e%252e%252ftestsecret%252fsecret.txt",
+			"%2E%2E%252Ftestsecret%252Fsecret.txt",
+			"..%252ftestsecret%252fsecret.txt",
+			"test%252F%252E%252E%252F%252E%252E%252Ftestsecret%252Fsecret.txt"
+	})
+	public void shouldRejectEncodedTraversalPath(String requestPath) throws Exception {
+		// Use mock ResourceResolver: i.e. we're only testing upfront validations...
+
+		Resource resource = mock(Resource.class);
+		given(resource.getFilename()).willThrow(new AssertionError("Resource should not be resolved"));
+		given(resource.getInputStream()).willThrow(new AssertionError("Resource should not be resolved"));
+		ResourceResolver resolver = mock(ResourceResolver.class);
+		given(resolver.resolveResource(any(), any(), any(), any())).willReturn(resource);
+
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(new ClassPathResource("test/", getClass())));
+		handler.setResourceResolvers(Collections.singletonList(resolver));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+
+		testInvalidPath(requestPath, handler);
+	}
+
+	@ParameterizedTest  // CVE-2024-38819
+	@ValueSource(strings = {
+			"link/../secret.txt",
+			"/link/../secret.txt",
+			"link/%2e%2e/secret.txt",
+			"link%2F..%2Fsecret.txt"
+	})
+	public void shouldRejectTraversalThroughSymbolicLink(String requestPath, @TempDir Path tempDir) throws Exception {
+		// <tempDir>/static/link -> <tempDir>/other/, so that static/link/../secret.txt
+		// resolves to <tempDir>/secret.txt, outside of the location
+		Files.write(tempDir.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path otherDir = Files.createDirectory(tempDir.resolve("other"));
+		Files.write(otherDir.resolve("inside.txt"), "inside".getBytes(StandardCharsets.UTF_8));
+		Path staticDir = Files.createDirectory(tempDir.resolve("static"));
+		try {
+			Files.createSymbolicLink(staticDir.resolve("link"), otherDir);
+		}
+		catch (IOException | UnsupportedOperationException ex) {
+			assumeTrue(false, "Symbolic links not supported: " + ex);
+		}
+		assertThat(Files.exists(staticDir.resolve("link").resolve("../secret.txt"))).isTrue();
+
+		ResourceHttpRequestHandler handler = new ResourceHttpRequestHandler();
+		handler.setLocations(Collections.singletonList(new FileSystemResource(staticDir.toString() + "/")));
+		handler.setServletContext(new TestServletContext());
+		handler.afterPropertiesSet();
+
+		// Resources reachable through the link within the location are still served
+		this.request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE, "link/inside.txt");
+		this.response = new MockHttpServletResponse();
+		handler.handleRequest(this.request, this.response);
+		assertThat(this.response.getStatus()).isEqualTo(HttpStatus.OK.value());
+		assertThat(this.response.getContentAsString()).isEqualTo("inside");
+
+		testInvalidPath(requestPath, handler);
 	}
 
 	private void testInvalidPath(String requestPath, ResourceHttpRequestHandler handler) throws Exception {
@@ -441,6 +514,24 @@ public class ResourceHttpRequestHandlerTests {
 		assertThat(this.handler.processPath("\\\\foo\\ \\bar\\\\baz\\\\")).isEqualTo("/foo/ /bar/baz/");
 		assertThat(this.handler.processPath("foo\\\\/\\////bar")).isEqualTo("foo/bar");
 
+	}
+
+	@Test  // gh-33689
+	public void processPathWithEncodedPath() {
+		// Nothing revealed by decoding: input returned as is
+		assertThat(this.handler.processPath("/foo/a%20b.txt")).isSameAs("/foo/a%20b.txt");
+
+		// Path that cannot be decoded: rejected with an empty path
+		assertThat(this.handler.processPath("/%foo%/bar.txt")).isEmpty();
+		assertThat(this.handler.processPath("/foo/%2E%2E%/bar.txt")).isEmpty();
+
+		// Encoded "../" revealed by decoding: input normalized
+		assertThat(this.handler.processPath("/foo/%2E%2E/bar.txt")).isEqualTo("/bar.txt");
+		assertThat(this.handler.processPath("%2E%2E%2Fbar.txt")).isEqualTo("../bar.txt");
+
+		// Double encoded "../" revealed by decoding twice: input normalized
+		assertThat(this.handler.processPath("/foo/%252E%252E/bar.txt")).isEqualTo("/bar.txt");
+		assertThat(this.handler.processPath("%252E%252E%252Fbar.txt")).isEqualTo("../bar.txt");
 	}
 
 	@Test

@@ -18,17 +18,29 @@ package org.springframework.web.reactive.function.server;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collections;
 import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.publisher.Mono;
 import reactor.test.StepVerifier;
 
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.http.HttpMethod;
 import org.springframework.web.testfixture.http.server.reactive.MockServerHttpRequest;
 import org.springframework.web.testfixture.server.MockServerWebExchange;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 /**
  * @author Arjen Poutsma
@@ -93,6 +105,97 @@ public class PathResourceLookupFunctionTests {
 		StepVerifier.create(result)
 				.expectComplete()
 				.verify();
+	}
+
+	@Test  // gh-33689
+	public void encodedPathWithinLocation() throws Exception {
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", fileSystemLocation());
+		Mono<Resource> result = function.apply(initRequest("/resources/response.txt"));
+
+		File expected = new ClassPathResource("child/response.txt", getClass()).getFile().getCanonicalFile();
+		StepVerifier.create(result)
+				.expectNextMatches(resource -> {
+					try {
+						return expected.equals(resource.getFile().getCanonicalFile());
+					}
+					catch (IOException ex) {
+						return false;
+					}
+				})
+				.expectComplete()
+				.verify();
+	}
+
+	@ParameterizedTest  // gh-33689
+	@ValueSource(strings = {
+			"..%2Fresponse.txt",
+			"%2E%2E%2Fresponse.txt",
+			"test%2F..%2F..%2Fresponse.txt",
+			"..%252Fresponse.txt",
+			"%252E%252E%252Fresponse.txt",
+			"%2E%2E%252Fresponse.txt",
+			"%2F%2F%2E%2E%2F%2F%2E%2E%2Fserver%2Fresponse.txt"
+	})
+	public void encodedTraversalPathIsRejected(String requestPath) throws Exception {
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", fileSystemLocation());
+		Mono<Resource> result = function.apply(initRequest("/resources/" + requestPath));
+
+		StepVerifier.create(result).expectComplete().verify();
+	}
+
+	@ParameterizedTest  // CVE-2024-38819
+	@ValueSource(strings = {
+			"link/%2e%2e/secret.txt",
+			"link/%2E%2E/secret.txt",
+			"link%2F..%2Fsecret.txt",
+			"link/../secret.txt"
+	})
+	public void traversalThroughSymbolicLinkIsRejected(String requestPath, @TempDir Path tempDir) throws Exception {
+		Resource location = symbolicLinkLocation(tempDir);
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**", location);
+
+		// Resources reachable through the link within the location are still served
+		StepVerifier.create(function.apply(initRequest("/resources/link/inside.txt")))
+				.expectNextCount(1)
+				.expectComplete()
+				.verify();
+
+		// "link/.." resolves outside the location on the file system
+		StepVerifier.create(function.apply(initRequest("/resources/" + requestPath)))
+				.expectComplete()
+				.verify();
+	}
+
+	/**
+	 * Create {@code <tempDir>/static/} as location, with {@code static/link}
+	 * pointing to {@code <tempDir>/other/}, so that {@code static/link/../secret.txt}
+	 * resolves to {@code <tempDir>/secret.txt}, outside of the location.
+	 */
+	private static Resource symbolicLinkLocation(Path tempDir) throws IOException {
+		Files.write(tempDir.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path otherDir = Files.createDirectory(tempDir.resolve("other"));
+		Files.write(otherDir.resolve("inside.txt"), "inside".getBytes(StandardCharsets.UTF_8));
+		Path staticDir = Files.createDirectory(tempDir.resolve("static"));
+		try {
+			Files.createSymbolicLink(staticDir.resolve("link"), otherDir);
+		}
+		catch (IOException | UnsupportedOperationException ex) {
+			assumeTrue(false, "Symbolic links not supported: " + ex);
+		}
+		assertThat(Files.exists(staticDir.resolve("link").resolve("../secret.txt"))).isTrue();
+		return new FileSystemResource(staticDir.toString() + "/");
+	}
+
+	private static Resource fileSystemLocation() throws Exception {
+		File dir = new ClassPathResource("org/springframework/web/reactive/function/server/child/").getFile();
+		return new FileSystemResource(dir.getPath() + "/");
+	}
+
+	private static ServerRequest initRequest(String requestUri) {
+		// Use the URI variant: the String variant re-encodes, and these tests rely on the raw path
+		MockServerHttpRequest mockRequest =
+				MockServerHttpRequest.method(HttpMethod.GET, URI.create("https://localhost" + requestUri)).build();
+		return new DefaultServerRequest(MockServerWebExchange.from(mockRequest), Collections.emptyList());
 	}
 
 	@Test
